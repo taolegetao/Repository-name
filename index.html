@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>心语花境 - 终极视觉版</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <style>
+        body, html { margin: 0; padding: 0; overflow: hidden; background: #000; font-family: "Microsoft YaHei", sans-serif; }
+        #input_video {
+            position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+            object-fit: cover; transform: scaleX(-1); transition: filter 0.8s; z-index: 1;
+        }
+        .v-off { filter: brightness(0); }
+        .v-on { filter: brightness(0.9) contrast(1.1) saturate(1.2); }
+
+        #visual_canvas { position: fixed; top: 0; left: 0; z-index: 2; pointer-events: none; }
+        
+        #ui-layer {
+            position: fixed; top: 30px; right: 30px; z-index: 100;
+            display: flex; align-items: center; gap: 15px; opacity: 0; transition: opacity 1s;
+        }
+        .mode-label { color: #fff; font-size: 14px; letter-spacing: 2px; text-shadow: 0 0 8px #000; }
+        .toggle-box {
+            width: 54px; height: 28px; background: rgba(255,255,255,0.2);
+            border-radius: 14px; position: relative; cursor: pointer; border: 1px solid rgba(255,255,255,0.4);
+        }
+        .toggle-knob { width: 22px; height: 22px; background: #fff; border-radius: 50%; position: absolute; top: 2px; left: 3px; transition: 0.3s; }
+        .is-on .toggle-knob { left: 27px; background: #ffd700; box-shadow: 0 0 10px #ffd700; }
+
+        #start-btn {
+            position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            padding: 20px 60px; border: 1px solid rgba(255,255,255,0.3);
+            background: rgba(0,0,0,0.8); color: #fff; cursor: pointer;
+            backdrop-filter: blur(20px); z-index: 101; letter-spacing: 12px; border-radius: 50px;
+        }
+    </style>
+</head>
+<body>
+
+<video id="input_video" class="v-off"></video>
+<canvas id="visual_canvas"></canvas>
+
+<div id="ui-layer">
+    <span class="mode-label" id="status-text">关灯模式 · 超现实</span>
+    <div class="toggle-box" id="switcher"><div class="toggle-knob"></div></div>
+</div>
+
+<button id="start-btn">开启 · 幻境</button>
+<audio id="bgm" loop src="https://www.soundhelix.com/examples/mp3/SoundHelix-Song-15.mp3"></audio>
+
+<script>
+const videoElement = document.getElementById('input_video');
+const canvasElement = document.getElementById('visual_canvas');
+const ctx = canvasElement.getContext('2d');
+const startBtn = document.getElementById('start-btn');
+const switcher = document.getElementById('switcher');
+
+let isLightOn = false; 
+let plants = [];
+let seeds = [];
+let particles = [];
+let rings = [];
+let lastPositions = [{x:0,y:0}, {x:0,y:0}];
+let summonBuffer = 0;
+let lastSummonPos = { x: -1000, y: -1000 };
+
+// --- 扩充莫奈色彩矩阵，增加随机性 ---
+const MONET_COLORS = [
+    {h: 340, s: 45, l: 75}, // 粉
+    {h: 210, s: 35, l: 70}, // 蓝
+    {h: 50,  s: 60, l: 85}, // 奶油
+    {h: 280, s: 30, l: 75}, // 紫
+    {h: 15,  s: 50, l: 65}, // 橙红
+    {h: 190, s: 40, l: 80}, // 青
+    {h: 45,  s: 90, l: 70}  // 向日葵黄
+];
+
+function resize() { 
+    canvasElement.width = window.innerWidth; 
+    canvasElement.height = window.innerHeight; 
+}
+window.addEventListener('resize', resize);
+resize();
+
+switcher.onclick = () => {
+    isLightOn = !isLightOn;
+    plants = []; seeds = []; rings = []; particles = []; 
+    switcher.classList.toggle('is-on');
+    videoElement.className = isLightOn ? 'v-on' : 'v-off';
+    document.getElementById('status-text').innerText = isLightOn ? '开灯模式 · 莫奈花园' : '关灯模式 · 超现实';
+};
+
+class Particle {
+    constructor(x, y, color, vx, vy, type) {
+        this.x = x; this.y = y; this.color = color;
+        this.type = type;
+        this.vx = vx * 0.4; this.vy = vy * 0.4;
+        this.life = isLightOn ? 100 : 1.0;
+        this.decay = isLightOn ? 2.5 : (type === 'petal' ? 0.015 : 0.03);
+    }
+    update() {
+        this.x += this.vx; this.y += this.vy;
+        if(isLightOn) { this.vx *= 0.95; this.vy *= 0.95; }
+        this.life -= this.decay;
+    }
+    draw() {
+        if (this.life <= 0) return;
+        ctx.save();
+        ctx.globalAlpha = isLightOn ? 1.0 : this.life;
+        ctx.fillStyle = this.color;
+        const s = this.type === 'petal' ? (isLightOn ? 4 : 3) : 1.5;
+        ctx.fillRect(this.x - s/2, this.y - s/2, s, s);
+        ctx.restore();
+    }
+}
+
+class Plant {
+    constructor(x, isSummoned = false) {
+        this.x = x; this.height = 0; this.bloom = 0; this.dead = false;
+        this.phase = Math.random() * Math.PI * 2;
+        this.age = 0;
+        this.maxAge = isSummoned ? 200 + Math.random()*200 : 800 + Math.random()*800;
+        
+        const r = Math.random();
+        if (r < 0.35) {
+            this.style = 5; // 草
+            this.hue = 90 + Math.random() * 50;
+            this.sat = 20 + Math.random() * 20;
+            this.targetHeight = canvasElement.height * (0.08 + Math.random() * 0.12);
+        } else {
+            this.style = Math.floor(Math.random() * 5);
+            // 莫奈配色逻辑：从矩阵中随机选一个基准色，再进行细微偏移
+            const base = MONET_COLORS[Math.floor(Math.random() * MONET_COLORS.length)];
+            this.hue = base.h + (Math.random() - 0.5) * 20; 
+            this.sat = base.s + (Math.random() - 0.5) * 15;
+            this.light = base.l + (Math.random() - 0.5) * 10;
+            this.targetHeight = canvasElement.height * (0.15 + Math.random() * 0.35);
+        }
+    }
+    disintegrate(vx, vy) {
+        if(this.dead) return; this.dead = true;
+        const count = this.style === 5 ? 10 : 45;
+        const pColor = isLightOn ? `hsl(${this.hue}, ${this.sat}%, ${this.light || 80}%)` : (this.style === 3 ? '#fff' : `hsla(${this.hue}, 80%, 80%, 0.8)`);
+        for(let i=0; i<count; i++) {
+            particles.push(new Particle(this.x, canvasElement.height - this.height, pColor, vx + (Math.random()-0.5)*12, vy + (Math.random()-0.5)*12, 'petal'));
+        }
+    }
+    update() {
+        if(this.height < this.targetHeight) this.height += 5;
+        else if(this.bloom < 1 && this.style !== 5) this.bloom += 0.04;
+        this.age++; if(this.age > this.maxAge) this.disintegrate(0, -1);
+    }
+    draw() {
+        const ty = canvasElement.height - this.height;
+        const sway = Math.sin(Date.now() * 0.002 + this.phase) * (isLightOn ? this.height * 0.07 : 18);
+        ctx.save();
+        if (isLightOn) {
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.strokeStyle = this.style === 5 ? `hsl(${this.hue}, 20%, 50%)` : `hsl(${this.hue}, 30%, 30%)`;
+            ctx.lineWidth = this.style === 5 ? 1.5 : 2.5;
+        } else {
+            ctx.globalCompositeOperation = 'lighter';
+            const grad = ctx.createLinearGradient(this.x, canvasElement.height, this.x + sway, ty);
+            grad.addColorStop(0, `hsla(${this.hue}, 40%, 10%, 0)`);
+            grad.addColorStop(1, this.style === 5 ? `hsla(${this.hue}, 60%, 40%, 0.4)` : `hsla(${this.hue}, 60%, 85%, 0.5)`);
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = this.style === 5 ? 1 : 2;
+        }
+        ctx.beginPath(); ctx.moveTo(this.x, canvasElement.height);
+        ctx.quadraticCurveTo(this.x + sway, canvasElement.height - this.height/2, this.x + sway, ty);
+        ctx.stroke();
+
+        if(this.style !== 5 && this.bloom > 0.1) {
+            ctx.translate(this.x + sway, ty);
+            const r = this.bloom * (isLightOn ? 35 : 42);
+            if (isLightOn) {
+                ctx.fillStyle = `hsl(${this.hue}, ${this.sat}%, ${this.light}%)`;
+                if (this.style === 0) {
+                    for(let i=0; i<6; i++) { ctx.rotate(Math.PI/3); ctx.beginPath(); ctx.ellipse(0, -r/2, r/2, r, 0, 0, Math.PI*2); ctx.fill(); }
+                    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(0,0,4,0,Math.PI*2); ctx.fill();
+                } else if(this.style === 1) {
+                    for(let i=0; i<3; i++) { ctx.rotate(Math.PI/1.5); ctx.beginPath(); ctx.bezierCurveTo(-r, -r, r, -r, 0, 0); ctx.fill(); }
+                } else if(this.style === 2) {
+                    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2;
+                    for(let i=0; i<12; i++) { ctx.rotate(Math.PI/6); ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0, -r); ctx.stroke(); ctx.beginPath(); ctx.arc(0, -r, 3, 0, Math.PI*2); ctx.fillStyle="#fff"; ctx.fill(); }
+                } else if(this.style === 3) {
+                    for(let i=0; i<10; i++) { ctx.rotate(Math.PI/5); ctx.beginPath(); ctx.ellipse(0,-r/1.5, r/3, r/1.5, 0,0,Math.PI*2); ctx.fill(); }
+                    ctx.fillStyle = "rgba(0,0,0,0.2)"; ctx.beginPath(); ctx.arc(0,0,r/4,0,Math.PI*2); ctx.fill();
+                } else {
+                    ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fill();
+                }
+            } else {
+                // 超现实风格保持原有透明旋转
+                if(this.style === 0) {
+                    for(let i=0; i<6; i++) { ctx.rotate(Math.PI/3); ctx.fillStyle = `hsla(${this.hue}, 80%, 75%, 0.15)`; ctx.beginPath(); ctx.ellipse(0, -r/2, r/2, r, 0, 0, Math.PI*2); ctx.fill(); }
+                } else if(this.style <= 2) {
+                    const p = this.style === 1 ? 3 : 4; for(let i=0; i<p; i++) { ctx.rotate((Math.PI*2)/p); ctx.fillStyle = `hsla(${this.hue}, 70%, 70%, 0.2)`; ctx.beginPath(); ctx.moveTo(0,0); ctx.bezierCurveTo(-r, -r, r, -r, 0, 0); ctx.fill(); }
+                } else if(this.style === 3) {
+                    ctx.strokeStyle = "rgba(255,255,255,0.3)"; for(let i=0; i<16; i++) { ctx.rotate(Math.PI/8); ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0, -r); ctx.stroke(); ctx.beginPath(); ctx.arc(0, -r, 2, 0, Math.PI*2); ctx.fillStyle="#fff"; ctx.fill(); }
+                } else if(this.style === 4) {
+                    for(let i=0; i<10; i++) { ctx.rotate(Math.PI/5); ctx.fillStyle = "rgba(255,200,0,0.3)"; ctx.beginPath(); ctx.ellipse(0, -r/1.5, r/4, r/1.5, 0, 0, Math.PI*2); ctx.fill(); } ctx.fillStyle = "rgba(60,40,0,0.7)"; ctx.beginPath(); ctx.arc(0,0,r/3.5,0,Math.PI*2); ctx.fill();
+                }
+            }
+        }
+        ctx.restore();
+    }
+}
+
+const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.75 });
+
+hands.onResults((results) => {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+    let midX = 0, midY = 0, detectedSummon = false;
+    if (results.multiHandLandmarks) {
+        if (results.multiHandLandmarks.length === 2) {
+            const h1 = results.multiHandLandmarks[0][8]; 
+            const h2 = results.multiHandLandmarks[1][8];
+            if (Math.hypot(h1.x - h2.x, h1.y - h2.y) < 0.25) {
+                detectedSummon = true;
+                midX = (1 - (h1.x + h2.x)/2) * canvasElement.width;
+                midY = ((h1.y + h2.y)/2) * canvasElement.height;
+                lastSummonPos = { x: midX, y: midY };
+                summonBuffer = 10;
+            }
+        }
+        results.multiHandLandmarks.forEach((lm, idx) => {
+            const cx = (1 - lm[8].x) * canvasElement.width;
+            const cy = lm[8].y * canvasElement.height;
+            const lastPos = lastPositions[idx] || {x: cx, y: cy};
+            ctx.save();
+            ctx.fillStyle = isLightOn ? "#FFFFAA" : "#FFF";
+            if(!isLightOn) { ctx.shadowBlur = 15; ctx.shadowColor = "#fff"; }
+            ctx.beginPath(); ctx.arc(cx, cy, 6, 0, Math.PI*2); ctx.fill();
+            ctx.restore();
+            
+            if (Math.hypot(lm[8].x - lm[4].x, lm[8].y - lm[4].y) < 0.05 && Math.random() > 0.7) {
+                seeds.push({ x: cx + (Math.random()-0.5)*15, y: cy, vy: 12 });
+                rings.push({ x: cx, y: cy, r: 5, a: 1.0 });
+            }
+            const speed = Math.hypot(cx - lastPos.x, cy - lastPos.y);
+            if (speed > 22) {
+                plants.forEach(p => { if(!p.dead && Math.hypot(cx - p.x, cy - (canvasElement.height - p.height)) < 160) p.disintegrate(cx-lastPos.x, cy-lastPos.y); });
+            }
+            lastPositions[idx] = {x: cx, y: cy};
+        });
+    }
+
+    if (detectedSummon || summonBuffer > 0) {
+        if(summonBuffer > 0) summonBuffer--;
+        ctx.save();
+        ctx.translate(lastSummonPos.x, lastSummonPos.y + 60);
+        if (isLightOn) {
+            const breath = Math.sin(Date.now() * 0.0015);
+            const coreR = 25 + breath * 3;
+            ctx.fillStyle = "#FFF"; ctx.beginPath(); ctx.arc(0,0,coreR,0,Math.PI*2); ctx.fill();
+            ctx.fillStyle = "#FFD700"; ctx.beginPath(); ctx.arc(0,0,coreR*0.6,0,Math.PI*2); ctx.fill();
+            ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+            for(let i=0; i<12; i++) {
+                ctx.rotate(Math.PI/6);
+                const len = (i%2===0) ? 20+breath*15 : 10+breath*8;
+                ctx.beginPath(); ctx.moveTo(coreR+8,0); ctx.lineTo(coreR+8+len, 0); ctx.stroke();
+            }
+        } else {
+            const breath = Math.sin(Date.now() * 0.006) * 15;
+            const radius = 65 + breath;
+            const g = ctx.createRadialGradient(0,0,0, 0,0, radius);
+            g.addColorStop(0, 'rgba(255,255,255,0.9)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, radius, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+        if (Math.random() > 0.4) plants.push(new Plant(Math.random() * canvasElement.width, true));
+    }
+
+    // --- 波纹逻辑：实心白椭圆 (白天) vs 圆形圈 (黑夜) ---
+    rings.forEach((r, i) => {
+        r.r += isLightOn ? 3 : 4; 
+        r.a -= 0.04;
+        if(r.a <= 0) rings.splice(i,1);
+        else {
+            ctx.save();
+            if(isLightOn) {
+                // 白天：实心纯白椭圆（模拟云朵/浮萍）
+                ctx.fillStyle = "#FFFFFF"; 
+                ctx.beginPath();
+                ctx.ellipse(r.x, r.y, Math.min(r.r, 50), Math.min(r.r, 50) * 0.3, 0, 0, Math.PI*2);
+                ctx.fill();
+            } else {
+                // 黑夜：白色圆形线圈
+                ctx.strokeStyle = `rgba(255,255,255,${r.a})`;
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.arc(r.x, r.y, r.r, 0, Math.PI*2);
+                ctx.stroke();
+            }
+            ctx.restore();
+        }
+    });
+
+    seeds.forEach((s, i) => {
+        s.y += s.vy;
+        if(isLightOn) {
+            s.x += Math.sin(Date.now()*0.005 + s.y*0.01)*1.5;
+            ctx.fillStyle = "#FFF";
+            ctx.beginPath(); ctx.moveTo(s.x, s.y);
+            ctx.bezierCurveTo(s.x-4, s.y+4, s.x-4, s.y+10, s.x, s.y+10);
+            ctx.bezierCurveTo(s.x+4, s.y+10, s.x+4, s.y+4, s.x, s.y); ctx.fill();
+        } else {
+            ctx.fillStyle = "#fff"; ctx.fillRect(s.x-1, s.y-1, 3, 3);
+        }
+        if(s.y >= canvasElement.height) { plants.push(new Plant(s.x)); seeds.splice(i,1); }
+    });
+
+    plants.forEach((p, i) => { if(p.dead) plants.splice(i,1); else { p.update(); p.draw(); } });
+    particles.forEach((p, i) => { p.update(); if(p.life <= 0) particles.splice(i,1); else p.draw(); });
+});
+
+startBtn.onclick = () => {
+    startBtn.style.display='none';
+    document.getElementById('ui-layer').style.opacity = '1';
+    videoElement.style.display='block';
+    bgm.play();
+    new Camera(videoElement, { onFrame: async () => { await hands.send({image: videoElement}); }, width: 1280, height: 720 }).start();
+};
+</script>
+</body>
+</html>
